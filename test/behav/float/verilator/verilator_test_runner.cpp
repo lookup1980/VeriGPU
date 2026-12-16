@@ -67,7 +67,7 @@ int main(int argc, char **argv, char **env)
     }
 
     assert(int(dut_finish()));
-    assert(~int(dut_fail()));
+    assert(!dut_fail());
     std::cout << "finished" << std::endl;
 
     dut_delete();

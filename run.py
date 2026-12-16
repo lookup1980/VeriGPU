@@ -1,25 +1,20 @@
-import os
 import argparse
+import subprocess
 import sys
+from pathlib import Path
 
 
 def run(args):
     args.name = args.name.replace('.asm', '').replace('examples/direct/', '')
-    assert os.system(
-        f'{sys.executable} verigpu/assembler.py'
-        f' --in-asm examples/direct/{args.name}.asm'
-        ' --offset 128'
-        ' --out-hex build/prog.hex') == 0
-    with open('test/behav/core_and_mem_driver.sv') as f:
-        comp_driver = f.read()
-    comp_driver = comp_driver.replace('{PROG}', 'prog')
-    with open('build/core_and_mem_driver.sv', 'w') as f:
-        f.write(comp_driver)
-    os.system(f'cat examples/direct/{args.name}.asm')
+    Path('build').mkdir(exist_ok=True)
+    program = Path('examples/direct') / f'{args.name}.asm'
+    subprocess.run([sys.executable, 'verigpu/assembler.py', '--in-asm', program,
+                    '--offset', '128', '--out-hex', 'build/prog.hex'], check=True)
+    print(program.read_text())
     if args.verilator:
-        os.system('test/behav/verilator/run.sh | tee /tmp/out.txt')
+        command = ['test/behav/verilator/run.sh']
     else:
-        assert os.system(
+        subprocess.run((
             'iverilog -Wall -g2012 -pfileline=1 src/assert.sv src/op_const.sv'
             ' src/const.sv src/int/int_div_regfile.sv'
             ' src/float/float_params.sv src/float/float_add_pipeline.sv'
@@ -27,44 +22,27 @@ def run(args):
             ' src/generated/mul_pipeline_cycle_24bit_2bpc.sv src/float/float_mul_pipeline.sv'
             ' src/generated/mul_pipeline_cycle_32bit_2bpc.sv src/int/mul_pipeline_32bit.sv'
             ' src/core.sv test/behav/core_and_mem.sv'
-            ' src/mem_large.sv src/global_mem_controller.sv build/core_and_mem_driver.sv') == 0
-        os.system('./a.out | tee /tmp/out.txt')
-    with open('/tmp/out.txt') as f:
-        output = f.read()
-        if 'ERROR' in output:
-            for line in output.split('\n'):
-                if 'ERROR' in line:
-                    print(line)
-            print('')
-            raise Exception('Error')
-    if os.path.exists(f'examples/direct/expected/{args.name}_expected.txt'):
-        with open('/tmp/out.txt') as f:
-            output = f.read()
-            output = '\n'.join([line for line in output.split('\n') if line.startswith('out')])
-        with open(f'examples/direct/expected/{args.name}_expected.txt') as f:
-            expected = f.read().strip()
-        print('')
-        print('Target prog: ' + args.name)
-        print('')
-        if output.startswith('out 0'):
-            output_l = ['out 0 ' + out.strip() for out in output.split('out 0 ') if out.strip() != '']
-        else:
-            output_l = ['out.s 0 ' + out.strip() for out in output.split('out.s 0 ') if out.strip() != '']
-        if len(expected) > 0:
-            assert len(output_l) > 0
-        for i, output in enumerate(output_l):
-            print('run', i)
-            print('output')
-            print(output)
-            if expected != output:
-                print('TEST ERROR: output mismatch')
-                print('')
-                print('actual:')
-                print(output)
-                print('')
-                print('expected:')
-                print(expected)
-                raise Exception('assert failed')
+            ' src/mem_large.sv src/global_mem_controller.sv test/behav/core_and_mem_driver.sv'
+        ).split(), check=True)
+        command = ['./a.out']
+
+    result = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+    print(result.stdout, end='')
+    result.check_returncode()
+    if 'ERROR' in result.stdout or 'default: HALT' in result.stdout:
+        raise RuntimeError('Simulation error or unrecognized opcode')
+
+    runs = result.stdout.split('verilator_driver\n')[1:] if args.verilator else [result.stdout]
+    if len(runs) != (3 if args.verilator else 1):
+        raise RuntimeError(f'Unexpected simulation count: {len(runs)}')
+    reference = program.parent / 'expected' / f'{args.name}_expected.txt'
+    if reference.exists():
+        expected = reference.read_text().strip()
+        print('Target prog:', args.name)
+        for i, log in enumerate(runs):
+            output = '\n'.join(line for line in log.splitlines() if line.startswith(('out ', 'out.s ')))
+            if output != expected:
+                raise RuntimeError(f'Run {i} output mismatch\nactual:\n{output}\nexpected:\n{expected}')
             print('output verified')
 
 

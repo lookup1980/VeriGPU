@@ -126,6 +126,7 @@ module core_and_mem_driver();
         end
 
         $display("t=%0d core_driver.halt %0b", $time, contr_core1_halt);
+        if (contr_core1_halt !== 1'b1) $fatal(1, "Core failed to halt");
         cycle_count = ($time - t_at_reset) / 10;
 
         $display("t=%0d core_driver monitor outpos %0d", $time, outpos);

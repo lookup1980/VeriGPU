@@ -1,6 +1,7 @@
 #include "gpu_runtime.h"
 #include <iostream>
 #include <cassert>
+#include <cmath>
 
 __global__ void sum_floats(float *in, unsigned int numValues, float *p_out) {
     // sum the ints in in, and write the result to *out
@@ -33,7 +34,7 @@ int main(int argc, char **argv, char **env)
 
     gpuCopyFromDevice((void *)&returnValue, ptrGpuOut, 1 * sizeof(float));
     std::cout << "sum_floats.cpp returned result " << returnValue << std::endl;
-    assert(abs(returnValue - 115.8003) < 0.0002); // 115.803
+    assert(std::fabs(returnValue - 115.8003) < 0.0002); // 115.803
 
     gpuDestroyContext();
 

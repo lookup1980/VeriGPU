@@ -137,6 +137,12 @@ int main(int argc, char **argv, char **env)
         // m_trace->dump(sim_time);
     }
 
+    if (!dut->contr_core1_halt) {
+        std::cerr << "ERROR: Core failed to halt" << std::endl;
+        delete dut;
+        return EXIT_FAILURE;
+    }
+
     unsigned i = 0;
     int int_i = 0;
     int float_i = 0;

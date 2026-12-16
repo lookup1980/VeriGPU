@@ -1,6 +1,7 @@
 #include "gpu_runtime.h"
 #include <iostream>
 #include <cassert>
+#include <cmath>
 
 
 __global__ void matrix_mul(
@@ -83,7 +84,7 @@ int main(int argc, char **argv, char **env)
 
     float checkValues[] = {22.4360, 127.3660, 28.9500, -98.3200, 33.4300, 13.8600, 51.1700, -7.0800};
     for(int i = 0; i < I * J; i++) {
-        assert(abs(checkValues[i] - res[i]) < 0.0002);
+        assert(std::fabs(checkValues[i] - res[i]) < 0.0002);
     }
 
     gpuDestroyContext();
