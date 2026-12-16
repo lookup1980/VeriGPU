@@ -34,6 +34,8 @@ Single-source compilation and runtime
 
 # Simulation
 
+[VeriGPU 前端研究、架构分析与复现指南（中文）](docs/study/README.md)
+
 <!-- ![toy proc workflow](/docs/img/toy_proc_workflow.png) -->
 
 <!-- ![Example output](/docs/img/example_output.png) -->
