@@ -70,10 +70,12 @@ for value, row in zip(values, rows):
     assert int(dec) == int(hx, 16) == int(bits, 2) == int.from_bytes(struct.pack(">f", value), "big")
 print("9 float conversions verified")'
     run_case runtime bash src/gpu_runtime/build-cmake.sh
+    run_case kernel-guards bash test/cpp/test_kernel_args/run.sh
     for source in examples/cpp_single_source/*.cpp; do
         name=$(basename "$source" .cpp)
         run_case "cpp-$name" bash examples/cpp_single_source/run.sh "$name"
     done
+    check_count cpp-kernel_args 'kernel_args PASS$' 1
     check_count cpp-sum_ints 'sum_ints.cpp returned result 31$' 10
 fi
 echo "PASS $group (Verilator seed $VERIGPU_SEED)"

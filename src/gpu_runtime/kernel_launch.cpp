@@ -5,18 +5,14 @@
 #include "kernel_abi.h"
 
 #include <algorithm>
-#include <sys/stat.h>
 #include <iostream>
 #include <memory>
 #include <vector>
 #include <map>
 #include <stdexcept>
-#include <set>
 #include <cstdlib>
-#include <mutex>
 #include <sstream>
 #include <fstream>
-#include <cassert>
 #include <tuple>
 // #include <experimental/filesystem>
 
@@ -214,14 +210,14 @@ void setKernelArgFloat(float value)
     launchConfiguration.args.emplace_back(new FloatArg(value));
 }
 
-static void *loadProgram(const KernelKey &key)
+static void *loadProgram(const LaunchConfiguration &config)
 {
     ostringstream program;
-    for (size_t i = 0; i < get<2>(key).size(); ++i)
+    for (size_t i = 0; i < config.args.size(); ++i)
         program << "lw a" << i << ", " << argBase + i * sizeof(uint32_t) << "(x0)\n";
     program << "li sp, " << stackTop << "\n"
-            << "jal x1, " << get<0>(key) << "\n"
-            << "halt\n" << get<1>(key);
+            << "jal x1, " << config.kernelName << "\n"
+            << "halt\n" << config.deviceriscvsourcecode;
 
     // The loads are part of the assembled image, so relocation starts at entry.
     vector<uint32_t> code;
@@ -238,7 +234,7 @@ static void *loadProgram(const KernelKey &key)
 
 void kernelGo()
 {
-    auto &config = launchConfiguration;
+    LaunchConfiguration config = std::move(launchConfiguration);
     if (config.args.size() > maxKernelArgs)
         throw runtime_error("Kernel requires more than 8 argument registers");
 
@@ -249,13 +245,12 @@ void kernelGo()
         signature.push_back(arg->getKind());
         words.push_back(arg->asUInt32());
     }
-    config.args.clear();
 
     KernelKey key(config.kernelName, config.deviceriscvsourcecode, std::move(signature));
     auto it = programs.find(key);
     if (it == programs.end())
     {
-        void *entry = loadProgram(key);
+        void *entry = loadProgram(config);
         it = programs.emplace(std::move(key), entry).first;
     }
 

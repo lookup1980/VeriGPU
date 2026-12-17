@@ -155,12 +155,13 @@ void gpuCopyFromDevice(void *destData, const void *gpuMemPtr, size_t numBytes)
     long numWords = numBytes >> 2;
     // std::cout << "gpuCopyFromDevice numWords=" << numWords << " sim_time=" << sim_time << std::endl;
     long i = 0;
-    const auto start = sim_time;
+    auto lastProgress = sim_time;
     while (i < numWords) {
-        if (sim_time - start >= MAX_SIM_TIME)
+        if (sim_time - lastProgress >= MAX_SIM_TIME)
             throw std::runtime_error("Incomplete GPU readback");
         // std::cout << "gpuCopyFromDevice i=" << i << " sim_time=" << sim_time << std::endl;
         if (dut->cpu_out_ack) {
+            lastProgress = sim_time;
             destDataWords[i] = dut->cpu_out_data;
             // std::cout << "gpuCopyFromDevice received word " << i << " which is " << destDataWords[i] << std::endl;
             i++;

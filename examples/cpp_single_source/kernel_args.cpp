@@ -10,9 +10,13 @@ __global__ void sum_ints(uint32_t *in, uint32_t count, uint32_t *out) {
     *out = sum;
 }
 
+// Clang gives this record distinct type identities in host and device IR.
+struct Results { uint32_t words[8]; };
+
 // Return all eight argument registers, including the output address itself.
-__global__ void echo_eight(uint32_t *out, uint32_t b, uint32_t c, uint32_t d,
+__global__ void echo_eight(Results *result, uint32_t b, uint32_t c, uint32_t d,
                            uint32_t e, uint32_t f, float g, float h) {
+    uint32_t *out = result->words;
     out[0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(out));
     out[1] = b;
     out[2] = c;
@@ -73,8 +77,9 @@ static void checkEight() {
         0x7ff, 0x800, 0xffffffff, 0x12345678, 0x87654321, 0x3fc00000, 0x80000000
     };
     resetOutput<8>(out);
-    echo_eight<<<dim3(1), dim3(1)>>>(out, 0x7ff, 0x800, 0xffffffff,
-                                    0x12345678, 0x87654321, 1.5f, -0.0f);
+    echo_eight<<<dim3(1), dim3(1)>>>(reinterpret_cast<Results *>(out),
+                                    0x7ff, 0x800, 0xffffffff, 0x12345678,
+                                    0x87654321, 1.5f, -0.0f);
     checkOutput(out, expected);
 }
 

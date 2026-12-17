@@ -532,13 +532,16 @@ namespace veriGPU
             auto &param = *info->params[i];
             const auto *arg = kernel->getArg(i);
             Type *type = arg->getType();
-            // One RV32 register per argument. A host pointer occupies more
-            // bytes in cudaSetupArgument but denotes a device address.
+            Type *hostType = stub->getArg(i)->getType();
+            // One RV32 register per argument. Named record types can have
+            // distinct LLVM identities across modules. Only their addresses
+            // cross this interface, with the host pointer width at setup.
+            const bool pointer = type->isPointerTy() && type->getPointerAddressSpace() == 0 &&
+                                 hostType->isPointerTy() && hostType->getPointerAddressSpace() == 0;
+            const bool scalar = (type->isIntegerTy(32) || type->isFloatTy()) && hostType == type;
             if (arg->hasByValAttr() || stub->getArg(i)->hasByValAttr() ||
-                !(type->isIntegerTy(32) || type->isFloatTy() ||
-                  (type->isPointerTy() && type->getPointerAddressSpace() == 0)) ||
-                stub->getArg(i)->getType() != type || param.value->getType() != type ||
-                M->getDataLayout().getTypeStoreSize(type) != param.size)
+                !(scalar || pointer) || param.value->getType() != hostType ||
+                M->getDataLayout().getTypeStoreSize(hostType) != param.size)
                 throw runtime_error("Unsupported or mismatched kernel argument " +
                                     std::to_string(i) + " in " + info->kernelName);
             param.paramIndex = i;
