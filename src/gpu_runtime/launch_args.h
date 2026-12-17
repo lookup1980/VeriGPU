@@ -4,6 +4,7 @@
 
 #include "llvm/Support/Casting.h" // for llvm rtti
 
+#include <cstring>
 #include <string>
 #include <sstream>
 
@@ -136,7 +137,10 @@ namespace VeriGPU
         float v;
         virtual uint32_t asUInt32()
         {
-            return (uint32_t)v;
+            uint32_t bits;
+            static_assert(sizeof(bits) == sizeof(v), "expected a 32-bit float");
+            std::memcpy(&bits, &v, sizeof(bits));
+            return bits;
         }
         virtual void appendToAsmSStream(std::ostringstream &oss, int argIndex)
         {

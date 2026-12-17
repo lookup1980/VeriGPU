@@ -2,7 +2,6 @@
 #include <iostream>
 #include <stdexcept>
 #include <fstream>
-#include <set>
 #include <verilated.h>
 #include <vector>
 #include <bitset>
@@ -10,6 +9,7 @@
 #include "gpu_card.h"
 
 #include "gpu_runtime.h"
+#include "kernel_abi.h"
 
 #define MAX_SIM_TIME 5000000
 // #define MAX_SIM_TIME 250
@@ -24,9 +24,8 @@ double sc_time_stamp()
 
 static gpu_card *dut = 0;
 
-// std::vector<MemoryInfo *> freeSpaces;
-static std::set<MemoryInfo *> freeSpaces;
-static std::set<MemoryInfo *> usedSpaces;
+static uint32_t nextAddress;
+static std::vector<MemoryInfo> userAllocations;
 
 enum e_instr
 {
@@ -48,6 +47,8 @@ void tick()
 
 void gpuCreateContext()
 {
+    if (dut)
+        throw std::runtime_error("GPU context already active");
     dut = new gpu_card;
     dut->rst = 0;
     // dut->oob_wen = 0;
@@ -59,13 +60,14 @@ void gpuCreateContext()
     dut->rst = 1;
     tick();
 
-    // we skip the first 32 words, so that we can have void pointers
-    MemoryInfo *p_memInfo = new MemoryInfo(128, totalMemoryBytes - 128);
-    freeSpaces.insert(p_memInfo);
+    // The kernel argument slots and stack are never returned by gpuMalloc.
+    nextAddress = VeriGPU::stackTop;
 }
 
 void gpuDestroyContext()
 {
+    VeriGPU::resetKernelCache();
+    userAllocations.clear();
     delete dut;
     dut = 0;
 }
@@ -76,45 +78,40 @@ std::ostream &operator<<(std::ostream &os, const MemoryInfo &mi)
     return os;
 }
 
+// There is no individual free operation. Keep user allocation bounds separate
+// from program images so a kernel pointer cannot designate code or padding.
+static void *allocateDeviceBytes(uint32_t bytes)
+{
+    if (!dut || !bytes || bytes > totalMemoryBytes)
+        throw std::runtime_error("Invalid GPU allocation");
+    const uint32_t alignedBytes = (bytes + 3u) & ~3u;
+    if (alignedBytes > totalMemoryBytes - nextAddress)
+        throw std::runtime_error("Not enough free space");
+    const uintptr_t address = nextAddress;
+    nextAddress += alignedBytes;
+    return reinterpret_cast<void *>(address);
+}
+
 void *gpuMalloc(uint32_t requestedBytes)
 {
-    // who should manage the memory? driver? gpu?
-    // maybe driver???
     std::cout << "gpuMalloc " << requestedBytes << std::endl;
-    MemoryInfo *freeSpace = 0;
-    for (auto it = freeSpaces.begin(), e = freeSpaces.end(); it != e; it++)
-    {
-        MemoryInfo *candidate = *it;
-        std::cout << " gpuMalloc candidate size " << candidate->size << " requested " << requestedBytes << std::endl;
-        if (candidate->size >= requestedBytes)
-        {
-            freeSpace = candidate;
-            break;
-        }
-    }
-    // std::cout << "freeSpace " << freeSpace << std::endl;
-    if (freeSpace == 0)
-    {
-        throw std::runtime_error(std::string("Not enough free space"));
-    }
-    // std::cout << "found freeSpace" << *freeSpace << std::endl;
-    if (freeSpace->size > requestedBytes + 256)
-    {
-        // std::cout << "splitting, since available chunk is size " << freeSpace->size
-        //           << " and we only need " << requestedBytes << std::endl;
-        MemoryInfo *secondSpace = new MemoryInfo(freeSpace->pos + requestedBytes, freeSpace->size - requestedBytes);
-        // std::cout << "new spaces " << *freeSpace << " " << *secondSpace << std::endl;
-        freeSpaces.erase(freeSpace);
-        freeSpaces.insert(secondSpace);
-        usedSpaces.insert(freeSpace);
-        return (void *)freeSpace->pos;
-    }
-    else
-    {
-        freeSpaces.erase(freeSpace);
-        usedSpaces.insert(freeSpace);
-        return (void *)freeSpace->pos;
-    }
+    void *ptr = allocateDeviceBytes(requestedBytes);
+    userAllocations.emplace_back(reinterpret_cast<uintptr_t>(ptr), requestedBytes);
+    return ptr;
+}
+
+void *VeriGPU::allocateProgram(uint32_t bytes)
+{
+    return allocateDeviceBytes(bytes);
+}
+
+bool VeriGPU::isDevicePointer(const void *ptr)
+{
+    const auto address = reinterpret_cast<uintptr_t>(ptr);
+    for (const auto &allocation : userAllocations)
+        if (address >= allocation.pos && address - allocation.pos < allocation.size)
+            return true;
+    return false;
 }
 
 void gpuCopyToDevice(void *gpuMemPtr, const void *srcData, size_t numBytes)
@@ -158,7 +155,10 @@ void gpuCopyFromDevice(void *destData, const void *gpuMemPtr, size_t numBytes)
     long numWords = numBytes >> 2;
     // std::cout << "gpuCopyFromDevice numWords=" << numWords << " sim_time=" << sim_time << std::endl;
     long i = 0;
-    while(i < numWords && sim_time < MAX_SIM_TIME) {
+    const auto start = sim_time;
+    while (i < numWords) {
+        if (sim_time - start >= MAX_SIM_TIME)
+            throw std::runtime_error("Incomplete GPU readback");
         // std::cout << "gpuCopyFromDevice i=" << i << " sim_time=" << sim_time << std::endl;
         if (dut->cpu_out_ack) {
             destDataWords[i] = dut->cpu_out_data;

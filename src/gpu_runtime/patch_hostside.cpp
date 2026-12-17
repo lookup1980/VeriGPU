@@ -9,6 +9,7 @@ We're going to comment out anything to do with structs for now, keep things simp
 // For doc, please see the corresponding include file, patch_hostside.h
 
 #include "patch_hostside.h"
+#include "kernel_abi.h"
 
 // #include "cocl/cocl_logging.h"
 #include "llvm_dump.h"
@@ -501,57 +502,11 @@ namespace veriGPU
         // - so if we load from the alloca instruction, we should have the value we want?
         // outs() << "getLaunchArgValue " << "\n";
         // Indentor indentor;
-        int size = (int)cast<ConstantInt>(inst->getOperand(1))->getZExtValue();
-        paramInfo->size = size;
-        if (!isa<Instruction>(inst->getOperand(0)))
-        {
-            outs() << "getlaunchvalue, first operatnd of inst is not an instruction..."
-                   << "\n";
-            // inst->dump();
-            // outs() << "\n";
-            // COCL_LLVM_DUMP(inst->getOperand(0));
-            // outs() << "\n";
-            throw runtime_error("getlaunchvalue, first operatnd of inst is not an instruction...");
-        }
-        Instruction *bitcast = cast<Instruction>(inst->getOperand(0));
-        AllocaInst *alloca = 0;
-        if (isa<BitCastInst>(bitcast))
-        {
-            alloca = cast<AllocaInst>(bitcast->getOperand(0));
-        }
-        else
-        {
-            alloca = cast<AllocaInst>(bitcast);
-        }
-        // Type *type = alloca->
-        // [Comment from 2022]: so, several years ago, LoadInst didnt need a first argument of Type *
-        //                    now it does. I wonder what type it needs? The type of the alloca?
-        //                    reminder, llvm code looks a little like:
-        //   %4 = alloca i32*, align 8
-        //   %5 = alloca i32, align 4
-        //   %6 = alloca i32*, align 8
-        //   store i32* %0, i32** %4, align 8
-        //   store i32 %1, i32* %5, align 4
-        //   store i32* %2, i32** %6, align 8
-        //   %7 = bitcast i32** %4 to i8*
-        //   %8 = call i32 @cudaSetupArgument(i8* %7, i64 8, i64 0)
-        //   %9 = icmp eq i32 %8, 0
-        //   br i1 %9, label %10, label %20
-
-        // 10:                                               ; preds = %3
-        //   %11 = bitcast i32* %5 to i8*
-        //   %12 = call i32 @cudaSetupArgument(i8* %11, i64 4, i64 8)
-        //   %13 = icmp eq i32 %12, 0
-        //   br i1 %13, label %14, label %20
-
-        // 14:                                               ; preds = %10
-        //   %15 = bitcast i32** %6 to i8*
-        //   %16 = call i32 @cudaSetupArgument(i8* %15, i64 8, i64 16)
-        //   %17 = icmp eq i32 %16, 0
-        //   br i1 %17, label %18, label %20
-        // [/Comment from 2022]
-        // std::cout << "dump type alloca get type:" << std::endl;
-        // VERIGPU_LLVM_DUMP(alloca->getType());
+        auto *size = dyn_cast<ConstantInt>(inst->getArgOperand(1));
+        auto *alloca = dyn_cast<AllocaInst>(inst->getArgOperand(0)->stripPointerCasts());
+        if (!size || !alloca)
+            throw runtime_error("Unsupported cudaSetupArgument layout");
+        paramInfo->size = size->getZExtValue();
         Instruction *load = new LoadInst(alloca->getAllocatedType(), alloca, "loadCudaArg", inst->getInst());
         paramInfo->value = load;
         paramInfo->pointer = alloca;
@@ -560,65 +515,34 @@ namespace veriGPU
     void PatchHostside::getLaunchTypes(
         llvm::Module *M, const llvm::Module *MDevice, GenericCallInst *inst, LaunchCallInfo *info)
     {
-        // input to this is a cudaLaunch instruction
-        // sideeffect is to populate in info:
-        // - name of the kernel
-        // - type of each of the kernel parameters (without the actual Value's)
-        // info->callTypes.clear();
-        // outs() << "getLaunchTypes()\n";
-
-        // Indentor indentor;
-
-        // the cudaLaunch bitcasts the function to a char *:
-        // so we need to walk back along that to get the original function:
-        BitCastInst *bitcast = cast<BitCastInst>(cast<ConstantExpr>(inst->getArgOperand(0))->getAsInstruction());
-        Function *hostFn = cast<Function>(bitcast->getOperand(0));
-
-        // PointerType *pointerFunctionType = cast<PointerType>(hostFn->getType());
-        // FunctionType *hostFnType = cast<FunctionType>(pointerFunctionType->getElementType());
-
-        info->stubKernelName = hostFn->getName().str();
-        // info->kernelName = info->stubKernelName;
-        // size_t pos = info->kernelName.find("__device_stub__", 0);
-        // info->kernelName.replace(pos, strlen("__device_stub__"), "_");
+        auto *stub = dyn_cast<Function>(inst->getArgOperand(0)->stripPointerCasts());
+        if (!stub)
+            throw runtime_error("Missing kernel launch stub");
+        info->stubKernelName = stub->getName().str();
         info->kernelName = nameRemoveDeviceStub(info->stubKernelName);
+        const auto *kernel = MDevice->getFunction(info->kernelName);
+        if (!kernel || kernel->isDeclaration() || kernel->isVarArg() ||
+            stub->arg_size() != kernel->arg_size() || info->params.size() != kernel->arg_size())
+            throw runtime_error("Kernel signature mismatch: " + info->kernelName);
+        if (kernel->arg_size() > VeriGPU::maxKernelArgs)
+            throw runtime_error("Kernel requires more than 8 argument registers: " + info->kernelName);
 
-        // Function *deviceFn = MDevice->getFunction(info->kernelName);
-        Function *deviceFn = M->getFunction(info->stubKernelName);
-        if (deviceFn == 0)
+        for (unsigned i = 0; i < kernel->arg_size(); ++i)
         {
-            cout << "ERROR: failed to find device kernel [" << info->kernelName << "]" << endl;
-            throw runtime_error("ERROR: failed to find device kernel " + info->kernelName);
-        }
-        FunctionType *deviceFnType = cast<FunctionType>(cast<PointerType>(deviceFn->getType())->getElementType());
-
-        int i = 0;
-        vector<Argument *> devicesideArgs;
-        for (auto it = deviceFn->arg_begin(); it != deviceFn->arg_end(); it++)
-        {
-            Argument *arg = &*it;
-            devicesideArgs.push_back(arg);
-        }
-        for (auto it = deviceFnType->param_begin(); it != deviceFnType->param_end(); it++)
-        {
-            Type *typeDevicesideFn = *it;
-            if (i >= (int)info->params.size())
-            {
-                cout << "warning: exceeded number of params" << endl;
-                break;
-            }
-            {
-                // Indentor indentor;
-                ParamInfo *paramInfo = info->params[i].get();
-
-                paramInfo->paramIndex = i;
-
-                paramInfo->devicesideArg = devicesideArgs[i];
-                paramInfo->devicesideByVal = paramInfo->devicesideArg->hasByValAttr();
-
-                paramInfo->typeDevicesideFn = typeDevicesideFn;
-            }
-            i++;
+            auto &param = *info->params[i];
+            const auto *arg = kernel->getArg(i);
+            Type *type = arg->getType();
+            // One RV32 register per argument. A host pointer occupies more
+            // bytes in cudaSetupArgument but denotes a device address.
+            if (arg->hasByValAttr() || stub->getArg(i)->hasByValAttr() ||
+                !(type->isIntegerTy(32) || type->isFloatTy() ||
+                  (type->isPointerTy() && type->getPointerAddressSpace() == 0)) ||
+                stub->getArg(i)->getType() != type || param.value->getType() != type ||
+                M->getDataLayout().getTypeStoreSize(type) != param.size)
+                throw runtime_error("Unsupported or mismatched kernel argument " +
+                                    std::to_string(i) + " in " + info->kernelName);
+            param.paramIndex = i;
+            param.typeDevicesideFn = type;
         }
     }
 

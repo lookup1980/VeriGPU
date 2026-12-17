@@ -2,6 +2,7 @@
 
 #include "kernel_launch_ext.h"
 #include "kernel_launch.h"
+#include "kernel_abi.h"
 
 #include <algorithm>
 #include <sys/stat.h>
@@ -16,7 +17,7 @@
 #include <sstream>
 #include <fstream>
 #include <cassert>
-#include <bitset>
+#include <tuple>
 // #include <experimental/filesystem>
 
 #include "stringhelper.h"
@@ -62,31 +63,16 @@ static std::string makePreferred(std::string path) {
     return path;
 }
 
-namespace VeriGPU
-{
-    // this lock works as follows:
-    // - configureKernel takes out a lock, and does not release it. This first level of locking will remain locked, until
-    //   the kernelGo funcgtion is called, and completed
-    // - then, each setArg etc method takes out an additional level of locking, in case they are called in parallel
-    //   (this second level might not be stricly necessary, I'm not sure...)
-    //   this second level is per-call, released at hte end
-    // - finally, kernelGo is called, takes out a second-level lock, then at the end releases both levels
-    //
-    // I suppose we could do this with two standard locks, rather than one recursive one. Might be easier to udnerstand/read
-    // in fact
-    // std::recursive_mutex launchMutex;
-}
-
-using namespace VeriGPU;
-
 static LaunchConfiguration launchConfiguration;
-// static DebugDumper debugDumper(&launchConfiguration);
+// One synchronous context. Different modules can contain the same symbol.
+using KernelKey = tuple<string, string, vector<Arg::ArgKind>>;
+static map<KernelKey, void *> programs;
 
-// std::unique_ptr<ArgStore_base> g_arg;
-
-// static std::map<std::string, vector<uint32_t>> codeByKernelName;
-static std::map<std::string, void *> gpuKernelByName;
-static void *stackGpu = 0;
+void VeriGPU::resetKernelCache()
+{
+    launchConfiguration = LaunchConfiguration{};
+    programs.clear();
+}
 
 size_t cuInit(unsigned int flags)
 {
@@ -164,7 +150,8 @@ namespace VeriGPU
             cmd_line += " --quiet";
         }
         int ret = system(cmd_line.c_str());
-        assert(ret == 0);
+        if (ret != 0)
+            throw runtime_error("Kernel assembly failed");
 
         // now get size of file
         std::ifstream fin;
@@ -188,37 +175,6 @@ namespace VeriGPU
         return kernelCodeSpaceNeeded;
     }
 
-    uint32_t upper(uint32_t val)
-    {
-        uint32_t bit11 = ((val >> 11) % 2);
-        uint32_t u = (val >> 12) + bit11;
-        std::bitset<32> ub(u);
-        // std::cout << "upper " << ub << std::endl;
-        return u;
-    }
-
-    uint32_t lower(uint32_t val)
-    {
-        // the return number will be signeed, in terms of bits, just stored in unsigned type
-        uint32_t l = val % (1 << 12);
-        std::bitset<32> lb(l);
-        // std::cout << "lower " << lb << std::endl;
-        return l;
-    }
-
-    void uint32_to_li(uint32_t a_reg_num, uint32_t val, vector<uint32_t> &code) {
-        // two RISC-V instructions will be created, and pushed onto code vector
-        // we'll always use two instructions, for consistency
-        // a_reg_num, is for eg a0, a1, a2; and means x10-x17
-        uint32_t val_upper = upper(val);
-        int32_t val_lower = lower(val);
-        uint32_t x_reg_num = a_reg_num + 10;
-        uint32_t lui = (val_upper << 12) | (x_reg_num << 7) | 0b0110111;
-        uint32_t addi = (val_lower << 20) | (x_reg_num << 15) | (0b000 << 12) | (x_reg_num << 7) | 0b0010011;
-        code.push_back(lui);
-        code.push_back(addi);
-    }
-
     std::string Int32Arg::str()
     {
         ostringstream oss;
@@ -226,279 +182,85 @@ namespace VeriGPU
         return oss.str();
     }
 
-    // std::string Int64Arg::str()
-    // {
-    //     ostringstream oss;
-    //     oss << "Int64Ar v=" << v;
-    //     return oss.str();
-    // }
-
-    // int32_t getNumCachedKernels()
-    // {
-    //     return getThreadVars()->getContext()->kernelCache.size();
-    // }
-
-    // int32_t getNumKernelCalls()
-    // {
-    //     return getThreadVars()->getContext()->numKernelCalls;
-    // }
-} // namespace VeriGPU
+}
 
 void configureKernel(const char *kernelName, const char *deviceriscvsourcecode)
 {
-    // pthread_mutex_lock(&launchMutex);
-    // launchMutex.lock();
-    // std::lock_guard<std::recursive_mutex> guard(launchMutex);
-    // VERIGPU_PRINT("=========================================");
+    // cudaConfigureCall has already installed this launch's grid and block.
+    launchConfiguration.args.clear();
     launchConfiguration.kernelName = kernelName;
     launchConfiguration.deviceriscvsourcecode = deviceriscvsourcecode;
-
-    // std::cout << "configureKernel kernelName=" << kernelName << std::endl;
-
-    // in order to handle by-value structs containing pointers to gpu structs, we're first going
-    // to add the first Memory object to the clmems, so it is available to the kernel, for
-    // dereferencing vmemlocs
-    // we are going to assume the first memory is at vmemloc=128 :-). very hacky :-DDD
-    // Memory *firstMem = findMemory((const char *)128);
-
-    // we're simply going to assume there is a single memory allocated and take that
-    // we'll verify this assumption before launhc, if we are in fact using vmem
-    // ThreadVars *v = getThreadVars();
-    // Memory *firstMem = *v->getContext()->memories.begin();
-    // std::cout << "setKernelArgHostsideBuffer firstMem=" << firstMem << std::endl;
-    // if its not zero, then pass it into kernel
-    // if (firstMem != 0)
-    // {
-        // launchConfiguration.clmems.push_back(firstMem->clmem);
-        // addClmemArg(firstMem->clmem);
-    // }
-
-    // pthread_mutex_unlock(&launchMutex);
 }
 
-void setKernelArgHostsideBuffer(char *pCpuStruct, int structAllocateSize)
+void setKernelArgHostsideBuffer(char *, int)
 {
-    // this receives a hostside struct. it will
-    // - allocate a gpu buffer, to hold the struct
-    // - queue an OpenCL command, to copy the hostside buffer to the gpu buffer
-    // - adds the gpu buffer, and its offset, to the kernel parameters:
-    //   - add the gpu buffer to list of unique clmems (if not already there)
-    //   - records the unique clmem index, for use in generation
-    //   - adds an integer arg, with value 0, as the offset arg
-    //
-    // Things this doesnt do:
-    // - parse/walk the struct (thats handled during opencl generation, later on, not here)
-    // - (well, and also in patch_hostside, which sends the other pointers through, separately)
-    //
-    // Things this does definitely need:
-    // - struct allocate size, so we know how big to make the gpu buffer, and how much
-    //   data to copy across, from the hostside struct pointer location
-    // - we wont add the clmem to the virtualmem table, so we wont delegate
-    //   anything to the setKernelArgGpuBuffer method (which expects an incoming
-    //   pointer to be a virtual pointer, not a cl_mem)
-
-    // pthread_mutex_unlock(&launchMutex);
+    throw runtime_error("By-value kernel buffers are not supported");
 }
 
-void setKernelArgPointerVoid(void *ptrVoid)
+void setKernelArgPointerVoid(void *ptr)
 {
-    // This adds a gpu buffer to the kernel args, adding it to the list of unique clmems,
-    // if not already present, and adding the offset, as a kernel parameter
-    //
-    // The size of the buffer is not needed (though the virtual memory system knows it :-) )
-    // The elementSize used to be used, but is no longer used/needed. Should probably be
-    // removed from the method parameters at some point.
-
-    // std::cout << "setKernelArgPointerVoid ptrVoid " << (size_t)ptrVoid << std::endl;
-    launchConfiguration.args.push_back(std::unique_ptr<Arg>(new PointerVoidArg(ptrVoid)));
-    // pthread_mutex_unlock(&launchMutex);
+    if (ptr && !isDevicePointer(ptr))
+        throw runtime_error("Invalid GPU kernel pointer");
+    launchConfiguration.args.emplace_back(new PointerVoidArg(ptr));
 }
-
-// void setKernelArgInt64(int64_t value)
-// {
-//     // std::lock_guard<std::recursive_mutex> guard(launchMutex);
-//     // pthread_mutex_lock(&launchMutex);
-//     launchConfiguration.args.push_back(std::unique_ptr<Arg>(new Int64Arg(value)));
-//     VERIGPU_PRINT("setKernelArgInt64 " << value);
-//     // pthread_mutex_unlock(&launchMutex);
-// }
 
 void setKernelArgInt32(int value)
 {
-    // std::lock_guard<std::recursive_mutex> guard(launchMutex);
-    // pthread_mutex_lock(&launchMutex);
-    launchConfiguration.args.push_back(std::unique_ptr<Arg>(new Int32Arg(value)));
-    // VERIGPU_PRINT("setKernelArgInt32 " << value);
-    // pthread_mutex_unlock(&launchMutex);
+    launchConfiguration.args.emplace_back(new Int32Arg(value));
 }
-
-// void setKernelArgInt8(char value)
-// {
-//     // std::lock_guard<std::recursive_mutex> guard(launchMutex);
-//     // pthread_mutex_lock(&launchMutex);
-//     launchConfiguration.args.push_back(std::unique_ptr<Arg>(new Int8Arg(value)));
-//     VERIGPU_PRINT("setKernelArgInt8 " << value);
-//     // pthread_mutex_unlock(&launchMutex);
-// }
 
 void setKernelArgFloat(float value)
 {
-    // std::lock_guard<std::recursive_mutex> guard(launchMutex);
-    // pthread_mutex_lock(&launchMutex);
-    launchConfiguration.args.push_back(std::unique_ptr<Arg>(new FloatArg(value)));
-    // VERIGPU_PRINT("setKernelArgFloat " << value);
-    // pthread_mutex_unlock(&launchMutex);
+    launchConfiguration.args.emplace_back(new FloatArg(value));
+}
+
+static void *loadProgram(const KernelKey &key)
+{
+    ostringstream program;
+    for (size_t i = 0; i < get<2>(key).size(); ++i)
+        program << "lw a" << i << ", " << argBase + i * sizeof(uint32_t) << "(x0)\n";
+    program << "li sp, " << stackTop << "\n"
+            << "jal x1, " << get<0>(key) << "\n"
+            << "halt\n" << get<1>(key);
+
+    // The loads are part of the assembled image, so relocation starts at entry.
+    vector<uint32_t> code;
+    const size_t size = assemble(0, program.str(), code, true);
+    if (!size || size > UINT32_MAX)
+        throw runtime_error("Invalid kernel image size");
+    void *entry = allocateProgram(size);
+    code.clear();
+    if (assemble(reinterpret_cast<uintptr_t>(entry), program.str(), code, true) != size)
+        throw runtime_error("Kernel image size changed during relocation");
+    gpuCopyToDevice(entry, code.data(), size);
+    return entry;
 }
 
 void kernelGo()
 {
-    try
+    auto &config = launchConfiguration;
+    if (config.args.size() > maxKernelArgs)
+        throw runtime_error("Kernel requires more than 8 argument registers");
+
+    vector<uint32_t> words;
+    vector<Arg::ArgKind> signature;
+    for (const auto &arg : config.args)
     {
-        // launchMutex.lock();
-        // pthread_mutex_lock(&launchMutex);
-        // VERIGPU_PRINT("kernelGo() kernel: " << launchConfiguration.kernelName);
-        // std::cout << "kernel source code " << launchConfiguration.deviceriscvsourcecode << std::endl;
-
-        // things we have to do:
-        // - allocate memory for stack (note: we should probably just keep this memory around between calls :) )
-        // - add header to assmebly which:
-        //    - populates stack pointer
-        //    - populates a0, a1 etc with function parameters
-        //    - calls the function
-        //    - halts
-        // - note: in reality, we should not be assembling for every kernel launch
-        //   TODO: fix this :)
-        // - compile assembly, to get size (might want to pass in offset > 2048, to ensure large enough,
-        //   since LI becomes one instruction for < 2048, and two instructions otherwise)
-        // - allocate gpu buffer for our assembly
-        // - recompile assembly with correct offset :P (ideally we could combine the 1st adn third steps somehow)
-        // - copy assembly to the gpu
-        // - modify comp.sv / proc.sv to have a way of controlling it
-        //    - a way to change PC
-        //    - a way to enable/disable
-        //    - a way to reset (but with a new pc)
-        // - modify memory so that both proc and controller can read/write to it
-        //   - but for now, we could just have the controller disable proc whilst copying data into memory :)
-        //   - still needs a way for them both to interface with memory controller though...
-        //   - maybe need to change protocol to talk with memory controller?
-        //        - send req=1
-        //        - mem controller responds busy=1 or ack=1
-        //        - if ack, can send data, once per clock cycle, until put req back to 0
-        //        - for receiving,
-        //        - hmmm, let's use AXI for that, eg https://developer.arm.com/documentation/102202/0200/Channel-transfers-and-transactions
-        //        - but lets use something simpler for now, to get single source compilation and launch working
-        //        - so for now we'll just have two write ports on memory, one for controller, and one for proc...
-        //          (fix this later)
-        // - modify controller.sv to integrate with comp.sv
-        // - trigger kernel launch
-        // - (for now) wait for kernel to finish (later on, kernel launch will be asynchronous)
-
-        // for comp.sv/proc.sv, so we can have:
-        // - enable/disable
-        // - add synchronous clear (and, do we even need async reset for the cores?
-        //   whats the worst they can do? write to global memory?
-        //   probalby need async reset on the controller though I guess?)
-        // - whilst disabled, can have something like req_set_pc, and pc_value
-
-        if(stackGpu == 0) {  // obviously not thread safe
-            stackGpu = gpuMalloc(stackSize);
-        }
-        // std::cout << "allocated stack pos=" << (size_t)(stack) << std::endl;
-/*
-Example of header for assembly:
-li sp, 1000
-addi sp, sp, -64
-li a0, 5
-sw a0, 60(sp)
-li a0, 12
-sw a0, 56(sp)
-li a0, 9
-sw a0, 52(sp)
-addi a0, sp, 52
-li a1, 3
-addi a2, sp, 48
-
-jal x1, _Z8sum_intsPjjS_
-
-halt
-*/
-
-        std::ostringstream asmHeader;
-        vector<uint32_t> paramsCode;  // hold LI code for parameters
-        for (int i = 0; i < launchConfiguration.args.size(); i++)
-        {
-            // VERIGPU_PRINT("arg i=" << i << " " << launchConfiguration.args[i]->str());
-            uint32_t arg_as_int = launchConfiguration.args[i]->asUInt32();
-            uint32_to_li(i, arg_as_int, paramsCode);
-        }
-        if (gpuKernelByName.find(launchConfiguration.kernelName) == gpuKernelByName.end()) {
-            // std::cout << "building kernel " << launchConfiguration.kernelName << std::endl;
-            // we should probably make the li for sp also dynamic
-            asmHeader << "li sp, " << ((size_t)(stackGpu) + stackSize) << std::endl;
-            asmHeader << "jal x1, " << launchConfiguration.kernelName << std::endl;
-            asmHeader << "halt" << std::endl;
-            // std::cout << "asmHeader:" << std::endl;
-            // std::cout << asmHeader.str() << std::endl;
-
-            std::string fullAssembly = asmHeader.str() + launchConfiguration.deviceriscvsourcecode;
-            // std::cout << std::endl;
-            // std::cout << "fullAssembly" << std::endl;
-            // std::cout << fullAssembly << std::endl;
-
-            vector<unsigned int> codeWords;
-            size_t mainSize = assemble(0, fullAssembly, codeWords, true);
-            size_t kernelCodeSpaceNeeded = mainSize + (paramsCode.size() << 2);
-
-            void *gpuKernelSpace = gpuMalloc(kernelCodeSpaceNeeded);
-            // std::cout << "gpuKernelSpace=" << (size_t)gpuKernelSpace << std::endl;
-
-            // now we need to reassemble, with offset at this new position
-            // we also need to add to the offset, for the parmeter LI instructions
-            codeWords.clear();
-            uint32_t reassemble_offset = (size_t)gpuKernelSpace + (paramsCode.size() << 2);
-            assemble(reassemble_offset, fullAssembly, codeWords, true);
-            // std::cout << "reassemble at offset " << reassemble_offset << std::endl;
-
-            vector<uint32_t> combinedCode;
-            combinedCode.reserve(kernelCodeSpaceNeeded >> 2);
-            combinedCode.insert(combinedCode.end(), paramsCode.begin(), paramsCode.end());
-            combinedCode.insert(combinedCode.end(), codeWords.begin(), codeWords.end());
-
-            gpuCopyToDevice(gpuKernelSpace, &combinedCode[0], combinedCode.size() << 2);
-
-            gpuKernelByName[launchConfiguration.kernelName] = gpuKernelSpace;
-        }
-
-        // std::cout << "copied kernel to device" << std::endl;
-
-        size_t global[3];
-        for (int i = 0; i < 3; i++)
-        {
-            global[i] = launchConfiguration.grid[i] * launchConfiguration.block[i];
-        }
-        // VERIGPU_PRINT("grid: " << launchConfiguration.grid << " block: " << launchConfiguration.block
-        //                     << " global: " << global);
-        int workgroupSize = launchConfiguration.block[0] * launchConfiguration.block[1] * launchConfiguration.block[2];
-        // VERIGPU_PRINT("workgroupSize=" << workgroupSize);
-
-        vector<uint32_t> args_as_ints;
-        for (int i = 0; i < launchConfiguration.args.size(); i++)
-        {
-            args_as_ints.push_back(launchConfiguration.args[i]->asUInt32());
-        }
-        // std::cout << "launching kernel" << std::endl;
-        gpuLaunchKernel(gpuKernelByName[launchConfiguration.kernelName], launchConfiguration.args.size(), &args_as_ints[0]);
-
-        // launchMutex.unlock();
-        // launchMutex.unlock();
-        // pthread_mutex_unlock(&launchMutex);
-        // pthread_mutex_unlock(&launchMutex);
+        signature.push_back(arg->getKind());
+        words.push_back(arg->asUInt32());
     }
-    catch (runtime_error &e)
+    config.args.clear();
+
+    KernelKey key(config.kernelName, config.deviceriscvsourcecode, std::move(signature));
+    auto it = programs.find(key);
+    if (it == programs.end())
     {
-        std::cout << "caught runtime error " << e.what() << std::endl;
-        throw e;
+        void *entry = loadProgram(key);
+        it = programs.emplace(std::move(key), entry).first;
     }
+
+    // The previous synchronous launch has completed. Only the data changes.
+    if (!words.empty())
+        gpuCopyToDevice(reinterpret_cast<void *>(argBase), words.data(), words.size() * sizeof(uint32_t));
+    gpuLaunchKernel(it->second, 0, nullptr);
 }
-
-// MyClass hostsidefuncs(__FILE__);
