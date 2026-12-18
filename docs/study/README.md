@@ -8,6 +8,7 @@
 | 特点、值得借鉴的做法、改进优先级与取舍 | [设计评审](design-review.md) |
 | 自带测试逐例结果、原始失败和解决方法 | [验证结果与排错记录](results.md) |
 | 五个问题分别如何触发、影响谁、如何修复和验收 | [五个前端问题逐项评审](five-issues.md) |
+| 问题 1 修复后的地址布局、测试和设备跟踪 | [方案 C 第一阶段实现与验证](kernel-arguments-stage-c.md) |
 | 问题 1 的完整传参路径、B/C 设计和实际 GPU 对照 | [Kernel 参数传递专题](kernel-arguments.md) |
 | 为什么已有示例通过仍会算错或卡住 | [五类偏差的最小复现实验](probes.md) |
 
@@ -21,7 +22,7 @@ cd VeriGPU
 bash docs/study/run.sh
 ```
 
-看到 `PASS all (Verilator seed 42)` 表示常规前端回归通过。复验包括 56 个 Python 用例、9 个 C++ 位转换向量、9 个 Icarus 脚本、Verilator 核编译及两个浮点测试、22 个汇编程序的 88 次输出比对，以及 6 个单源示例。大体积的 HIP 实验和预期暴露问题的诊断单独执行。
+看到 `PASS all (Verilator seed 42)` 表示常规前端回归通过。复验包括 56 个 Python 用例、9 个 C++ 位转换向量、9 个 Icarus 脚本、Verilator 核编译及两个浮点测试、22 个汇编程序的 88 次输出比对，以及 7 个单源示例和参数边界检查。大体积的 HIP 实验和预期暴露问题的诊断单独执行。
 
 ```bash
 # 另需 curl、unzip、sha256sum、PyTorch 下载站及约 10 GiB 临时空间
@@ -39,7 +40,7 @@ HIP 脚本依赖前一阶段生成的 `build/runtime-linux/libverigpu_runtime.so
 | `bash docs/study/run.sh py` | `python -m pytest -v test/py` | `pytest.log` |
 | `bash docs/study/run.sh sv` | `test/behav/run_sv_unit_tests.sh`、`run_examples.sh` | `sv.log`、`asm.log` |
 | `bash docs/study/run.sh verilator` | `test/behav/run_verilator_unit_tests.sh`、`run_examples_verilator.sh` | `vtor.log`、`asm-vtor.log` |
-| `bash docs/study/run.sh cpp` | 位转换、`src/gpu_runtime/build-cmake.sh`、逐个运行 `examples/cpp_single_source/run.sh` | `float-*.log`、`runtime.log`、`cpp-*.log` |
+| `bash docs/study/run.sh cpp` | 位转换、`src/gpu_runtime/build-cmake.sh`、参数校验、逐个运行 `examples/cpp_single_source/run.sh` | `float-*.log`、`runtime.log`、`kernel-guards.log`、`cpp-*.log` |
 | `bash docs/study/run-hip.sh` | 两个 `examples/pytorch/test_*.py` | 单独保存在 `build/study/hip/test_*.log` |
 
 用 `VERIGPU_SEED=123 bash docs/study/run.sh verilator` 更换 Verilator 单元测试和直接汇编随机初始化的种子。单源示例沿用项目自己的启动脚本，运行库未显式调用 `Verilated::commandArgs`，不能假设它应用了相同的随机配置。
@@ -68,6 +69,6 @@ podman run --rm --network=none -v "$PWD:/work" -w /work -e VERIGPU_SEED=42 "$ima
 | Python | pytest 8.3.5 及依赖锁定在 [run.sh](run.sh)，安装到 `build/study/py` |
 | 独立 HIP 实验 | PyTorch 1.11.0+rocm4.5.2，`torch.version.hip` 报 4.4.21432-f9dccde4，NumPy 1.23.5、typing-extensions 4.4.0 |
 
-以 `301c7ce` 为研究基线。恢复点依次为 `5416e74` 修复四个行为测试入口，`2af72b6` 加强失败判定，`8239ffd` 归档架构和评审。已从干净快照复验常规前端与 HIP 路径，并在隔离副本复现五项偏差。分支仅修改测试、示例断言、运行脚本和研究资料，保留产品问题供联合评审。
+以 `301c7ce` 为研究基线。恢复点依次为 `5416e74` 修复四个行为测试入口，`2af72b6` 加强失败判定，`8239ffd` 归档架构和评审。已从干净快照复验常规前端与 HIP 路径，并在隔离副本复现五项偏差。问题 1 在 `e7a0f72` 改用单核固定参数区，`5a2b2d7` 补齐边界验证并通过干净快照回归。问题 2 至 5 保留原状。
 
 范围按 [test 目录说明](../../test/README.md)、[examples](../../examples/README.md) 和 CI 的前端任务确定。略过 `cicd` 外层的 Yosys 版本探测，直接执行相应行为入口。未跑综合、门级仿真、静态时序或布局布线。周期来自行为仿真输出。明确停用的 [old](../../test/old/README.md)、[原型](../../prot/README.md)、第三方自测、未启用的 `.asm_` 文件与 Markdown 链接检查不计入产品回归。多核夹具额外做了编译诊断，未扩展到实现多核功能。

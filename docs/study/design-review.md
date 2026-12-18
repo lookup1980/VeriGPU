@@ -1,5 +1,7 @@
 # VeriGPU 设计评审
 
+> 本文保留修复前的分析，相关运行时源码链接固定到 `e394364`。问题 1 已采用[方案 C 第一阶段](kernel-arguments-stage-c.md)，当前求和示例的启动入口为 312，参数区从 128 开始。
+
 **最值得学习的是怎样把一条计算从 C++ 追到时钟边沿。最值得先改的是让错误可见。** 例如，两个矩阵相乘得到一组看似合理的数，仍有三个问题需要分别回答。内核用的是本次参数吗？乘加保留了旧的累加值吗？运行结束是正常返回、非法指令，还是等到了超时？现有代码能帮助定位这些问题，但还不能自动区分所有情况。
 
 本文以提交 `301c7ce` 为基线。行号对应基线，在当前分支打开时，测试文件可能已更新。按[研究记录](README.md)，基线六个单源示例均运行通过。下表列出额外实测，其他风险按源码推演，验收方法是建议补做的实验。完整执行路径见[架构说明](architecture.md)。
@@ -18,15 +20,15 @@
 
 ## 现有示例能证明什么
 
-[矩阵乘法示例](../../examples/cpp_single_source/matrix_mul.cpp#L6) 把三重循环和八个参考结果放在一个文件里，适合检查索引、浮点加乘与数据回传。[芯片顶层](../../src/gpu_die.sv#L82) 只实例化一个核心，[启动函数](../../src/gpu_runtime/kernel_launch.cpp#L474) 算出了线程尺寸，却没有将它们下发给核心。[浮点数据](../../src/float/float_params.sv) 有 1 位符号、8 位指数和 23 位尾数字段。因此，这个示例提供的证据限于这一组输入在单线程、32 位浮点布局下的结果。[项目愿景](../../README.md#L15)中的 BF16 和[规划表](../planning.md)中的 SIMT 还需要独立验证。
+[矩阵乘法示例](../../examples/cpp_single_source/matrix_mul.cpp#L6) 把三重循环和八个参考结果放在一个文件里，适合检查索引、浮点加乘与数据回传。[芯片顶层](../../src/gpu_die.sv#L82) 只实例化一个核心，[启动函数](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L474) 算出了线程尺寸，却没有将它们下发给核心。[浮点数据](../../src/float/float_params.sv) 有 1 位符号、8 位指数和 23 位尾数字段。因此，这个示例提供的证据限于这一组输入在单线程、32 位浮点布局下的结果。[项目愿景](../../README.md#L15)中的 BF16 和[规划表](../planning.md)中的 SIMT 还需要独立验证。
 
 ## 三个值得复用的做法
 
 ### 1. 给软硬件边界留下可检查的中间结果
 
-[单源编译脚本](../../examples/cpp_single_source/run.sh#L85) 保留主机原始 IR、设备 IR、设备汇编和改写后的主机 IR。[主机改写代码](../../src/gpu_runtime/patch_hostside.cpp#L645) 在启动处依次插入内核配置、各参数设置和 `kernelGo`。运行时再[写出汇编并调用汇编器](../../src/gpu_runtime/kernel_launch.cpp#L149)。这些中间结果让读者可以沿着一项具体数据排错。
+[单源编译脚本](../../examples/cpp_single_source/run.sh#L85) 保留主机原始 IR、设备 IR、设备汇编和改写后的主机 IR。[主机改写代码](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/patch_hostside.cpp#L645) 在启动处依次插入内核配置、各参数设置和 `kernelGo`。运行时再[写出汇编并调用汇编器](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L149)。这些中间结果让读者可以沿着一项具体数据排错。
 
-以 [sum_ints](../../examples/cpp_single_source/sum_ints.cpp#L5) 的第二个参数 `numInts=5` 为例。先在改写后的主机 IR 中找传入整数的调用，再看 [uint32_to_li](../../src/gpu_runtime/kernel_launch.cpp#L209) 如何为索引 1 生成目的寄存器 `x11` 的 `LUI/ADDI`。最后在进入内核时观察 `x11`，再检查主机读回的和是否为 31。注意，**单看 `prog.hex` 会漏掉参数指令**。C++ 在 [combinedCode](../../src/gpu_runtime/kernel_launch.cpp#L462) 中把它们拼到了汇编结果前面。
+以 [sum_ints](../../examples/cpp_single_source/sum_ints.cpp#L5) 的第二个参数 `numInts=5` 为例。先在改写后的主机 IR 中找传入整数的调用，再看 [uint32_to_li](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L209) 如何为索引 1 生成目的寄存器 `x11` 的 `LUI/ADDI`。最后在进入内核时观察 `x11`，再检查主机读回的和是否为 31。注意，**单看 `prog.hex` 会漏掉参数指令**。C++ 在 [combinedCode](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L462) 中把它们拼到了汇编结果前面。
 
 ### 2. 用小程序和同一个输出接口分离故障
 
@@ -57,7 +59,7 @@
 
 [core.sv](../../src/core.sv#L606) 对未知主操作码拉高 `halt`，与正常写停机地址使用相同信号。[控制器](../../src/gpu_controller.sv#L277) 看到它就返回 `cpu_out_ack`。所以，即使测试严格检查了 `halt`，主机仍可能把非法指令当成正常结束。
 
-**建议。** 给正常停机、非法指令和超时分配不同结果。异常至少携带 PC 和指令字，驱动遇到异常应返回失败。给 [gpuLaunchKernel 和 gpuCopyFromDevice](../../src/gpu_runtime/gpu_runtime.cpp#L144) 加每次调用独立的等待预算。前者目前无等待上限，后者使用从全局仿真开始累计的时间，超过上限即使没收齐也会返回。每次调用单独计时可避免前一个长任务耗尽后续读回的预算。
+**建议。** 给正常停机、非法指令和超时分配不同结果。异常至少携带 PC 和指令字，驱动遇到异常应返回失败。给 [gpuLaunchKernel 和 gpuCopyFromDevice](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L144) 加每次调用独立的等待预算。前者目前无等待上限，后者使用从全局仿真开始累计的时间，超过上限即使没收齐也会返回。每次调用单独计时可避免前一个长任务耗尽后续读回的预算。
 
 **验收。** 从同一输出程序派生三个结尾，分别为 `halt`、未知主操作码和原地跳转。预期只有第一个能返回成功并进入周期报表。另让控制器少回一个字，检查主机返回超时错误并报告实际接收字数。
 
@@ -67,13 +69,13 @@
 
 [示例](../../examples/cpp_single_source/sum_ints.cpp#L30) 用相同地址和长度重复求和十次。即使每次读回都是 31，也无法判定第二次传入的新值是否会生效。
 
-1. [启动配置](../../src/gpu_runtime/kernel_launch.cpp#L82) 是静态对象。[configureKernel 及参数设置函数](../../src/gpu_runtime/kernel_launch.cpp#L247) 更新名称和代码，把参数追加到 `args`。从这里到 `kernelGo` 结束未见清空。若每轮都追加三个参数，第七轮就是 21 个，加上两个头字段会超过控制器 [20 个槽位](../../src/gpu_controller.sv#L69)。这描述的是越界条件，各仿真器的具体表现需另测。
-2. [kernelGo](../../src/gpu_runtime/kernel_launch.cpp#L426) 每次生成装参数的指令，但只有首次遇到该内核名才上传包含参数的程序。后续虽会[发送参数字](../../src/gpu_runtime/kernel_launch.cpp#L484)，[控制器](../../src/gpu_controller.sv#L216) 收完后只用 `params[0]` 设置 PC，未将后续参数写入核心寄存器。即便清空了参数数组，旧入口代码仍可载入第一次的值。
-3. 还有独立的数值问题。[FloatArg::asUInt32](../../src/gpu_runtime/launch_args.h#L137) 使用数值强转，`1.5f` 会变成整数 1。传给浮点运算的 32 位位串应为 `0x3fc00000`。传入浮点数组指针的用例无法测到标量路径。
+1. [启动配置](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L82) 是静态对象。[configureKernel 及参数设置函数](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L247) 更新名称和代码，把参数追加到 `args`。从这里到 `kernelGo` 结束未见清空。若每轮都追加三个参数，第七轮就是 21 个，加上两个头字段会超过控制器 [20 个槽位](../../src/gpu_controller.sv#L69)。这描述的是越界条件，各仿真器的具体表现需另测。
+2. [kernelGo](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L426) 每次生成装参数的指令，但只有首次遇到该内核名才上传包含参数的程序。后续虽会[发送参数字](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L484)，[控制器](../../src/gpu_controller.sv#L216) 收完后只用 `params[0]` 设置 PC，未将后续参数写入核心寄存器。即便清空了参数数组，旧入口代码仍可载入第一次的值。
+3. 还有独立的数值问题。[FloatArg::asUInt32](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/launch_args.h#L137) 使用数值强转，`1.5f` 会变成整数 1。传给浮点运算的 32 位位串应为 `0x3fc00000`。传入浮点数组指针的用例无法测到标量路径。
 
 **最小改动方案 B。** 每次配置时创建独立的参数列表，按位复制浮点标量。保留已装载的函数体，按固定签名每次刷新入口参数指令，限制可用参数寄存器和数量。若采用该方案，可让控制器只收入口和零参数计数，避免维护两份参数。代价是每个参数多上传两条指令，而且同一入口不能并发改写。
 
-**评审后推荐方案 C。** 当前核可直接用固定入口读取保留在低地址的参数数据，串行启动完成后复用，未来并发时再为各次启动分配独立参数块。详见 [Kernel 参数传递专题](kernel-arguments.md)。多线程尺寸尚无语义时，建议在[配置阶段](../../src/gpu_runtime/kernel_launch.cpp#L110)像检查共享内存一样显式拒绝。
+**评审后推荐方案 C。** 当前核可直接用固定入口读取保留在低地址的参数数据，串行启动完成后复用，未来并发时再为各次启动分配独立参数块。详见 [Kernel 参数传递专题](kernel-arguments.md)。多线程尺寸尚无语义时，建议在[配置阶段](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L110)像检查共享内存一样显式拒绝。
 
 **验收。** 保持输入为 `[3,1,7,9,11]`，交替把前两个数的和写到 A，把五个数的和写到 B，每次先用哨兵值覆盖两个输出。连续 32 轮，检查目标为 4 或 31、另一位置未动、参数数目不增长。另用一个只写回浮点标量的内核按位比较 `1.5f` 和 `-0.0f`。
 
@@ -81,10 +83,10 @@
 
 | 输入 | 从代码可推得的后果 | 建议与验收 |
 |---|---|---|
-| 复制 5 字节到设备 | [运行时](../../src/gpu_runtime/gpu_runtime.cpp#L120) 将 5 作为长度发送，但按 `5 >> 2` 只推送一个字。[控制器](../../src/gpu_controller.sv#L288) 每收到一个字把地址加 4，第一次写后仍未到结束地址。下一拍可能把其他数据当成第二个字。 | 当前先约定地址和长度都按 4 字节对齐，零长度直接返回。分配器也要按字对齐。用 0、1、4、5、8 字节做双向测试，非法请求须在发命令前失败，随后正常复制仍能成功。完整字节支持需要写掩码或读改写。 |
-| 首次分配 1,000,000 字节，内核写入 `uint32_t` 数组的 `buf[249969]` | [分配器](../../src/gpu_runtime/gpu_runtime.cpp#L62) 从 128 开始，`128 + 249969 × 4 = 1000004`，落在分配区内。但[核心写地址译码](../../src/core.sv#L534) 会触发停机。主机复制则经过[另一条写入路径](../../src/global_mem_controller.sv#L170)，单测主机往返可能看不出来。 | 将三个调试地址统一移到可分配区之外，或从空闲区排除整个区间，同步汇编器和 RTL。检查分配范围与保留区无交集，同时用内核写普通边界地址、读回并确认执行到约定终点。 |
+| 复制 5 字节到设备 | [运行时](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L120) 将 5 作为长度发送，但按 `5 >> 2` 只推送一个字。[控制器](../../src/gpu_controller.sv#L288) 每收到一个字把地址加 4，第一次写后仍未到结束地址。下一拍可能把其他数据当成第二个字。 | 当前先约定地址和长度都按 4 字节对齐，零长度直接返回。分配器也要按字对齐。用 0、1、4、5、8 字节做双向测试，非法请求须在发命令前失败，随后正常复制仍能成功。完整字节支持需要写掩码或读改写。 |
+| 首次分配 1,000,000 字节，内核写入 `uint32_t` 数组的 `buf[249969]` | [分配器](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L62) 从 128 开始，`128 + 249969 × 4 = 1000004`，落在分配区内。但[核心写地址译码](../../src/core.sv#L534) 会触发停机。主机复制则经过[另一条写入路径](../../src/global_mem_controller.sv#L170)，单测主机往返可能看不出来。 | 将三个调试地址统一移到可分配区之外，或从空闲区排除整个区间，同步汇编器和 RTL。检查分配范围与保留区无交集，同时用内核写普通边界地址、读回并确认执行到约定终点。 |
 
-还有一个会干扰容量分析的单位差异。[运行时](../../src/gpu_runtime/gpu_runtime.cpp#L18) 的 16 MiB 按字节计算，[存储数组](../../src/global_mem_controller.sv#L42) 中 `memory_size` 的单位却是 32 位字。两者填入相同常量会让 RTL 数组名义容量达到 64 MiB。建议从一个字节容量推导字数，并分别核对最后一个合法字与第一个越界字。
+还有一个会干扰容量分析的单位差异。[运行时](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L18) 的 16 MiB 按字节计算，[存储数组](../../src/global_mem_controller.sv#L42) 中 `memory_size` 的单位却是 32 位字。两者填入相同常量会让 RTL 数组名义容量达到 64 MiB。建议从一个字节容量推导字数，并分别核对最后一个合法字与第一个越界字。
 
 ### P0 · 让汇编器和 RTL 对同一条指令给出相同承诺
 
@@ -115,7 +117,7 @@ fadd.s x3, x3, x3
 
 ### P1 · 隔离每个用例的编译与仿真产物
 
-基线 [run.py](../../run.py) 固定使用 `build/prog.hex`、`a.out` 和 `/tmp/out.txt`。[单源运行时](../../src/gpu_runtime/kernel_launch.cpp#L149) 也会写入 `build/prog.hex`。只检查退出码并不能发现两个程序互相覆盖文件。建议按用例分配独立工作目录，记录程序摘要和仿真器版本。在实现隔离前先串行执行。
+基线 [run.py](../../run.py) 固定使用 `build/prog.hex`、`a.out` 和 `/tmp/out.txt`。[单源运行时](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L149) 也会写入 `build/prog.hex`。只检查退出码并不能发现两个程序互相覆盖文件。建议按用例分配独立工作目录，记录程序摘要和仿真器版本。在实现隔离前先串行执行。
 
 验收时可同时运行两个输出不同的程序，再故意让其中一个汇编失败。另一个程序的输出和退出码应与单独运行时一致，汇编失败的程序不应有仿真成功记录。
 

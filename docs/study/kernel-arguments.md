@@ -1,5 +1,7 @@
 # Kernel 参数传递：为什么第二次启动仍然用旧长度
 
+> 本文保留修复前的分析，相关运行时源码链接固定到 `e394364`。问题 1 已采用[方案 C 第一阶段](kernel-arguments-stage-c.md)，当前求和示例的启动入口为 312，参数区从 128 开始。
+
 2026-12-17 · 基于 `0f00d58` 的单源 C++ 路径。本文复核现有源码、上次的编译产物和[两轮求和实验](probes.md)。方案 B 和 C 均为设计建议，未实现或仿真。地址和传输量的推演均以 32 位 VeriGPU 为准。
 
 **建议直接采用方案 C 的单核版本。** 让设备代码保持不变，每次调用把参数写到独立数据区。当前核已经有 `lw`，用低地址固定参数区就能把值装入现有 RISC-V 参数寄存器。首次实现可以沿用原有控制器和 RTL。若必须保持现有分配顺序和六条入口指令，方案 B 是可用的小改动方案。
@@ -44,7 +46,7 @@ flowchart TD
 
 1. **编译两次。** [run.sh](../../examples/cpp_single_source/run.sh#L85-L129) 分开生成宿主和设备 LLVM IR。设备 IR 仍标记 `nvptx64-nvidia-cuda`，随后专用 `llc-zfinx` 显式选择 `riscv32`、`+m,+zfinx`，产生 `sum_ints-device.s`。宿主侧最终链接 `libverigpu_runtime.so`。
 2. **识别启动桩。** 原宿主 IR 中，`cudaConfigureCall` 成功才调用编译器生成的启动桩。桩内三次 `cudaSetupArgument` 的“大小、偏移”分别为 `(8,0)`、`(4,8)`、`(8,16)`，然后调用 `cudaLaunch`。这是本次 64 位宿主的布局，不能把这 24 字节直接当成三个 RV32 参数。
-3. **改写调用。** [patch_hostside](../../src/gpu_runtime/patch_hostside.cpp#L729-L753) 按遇到的顺序收集参数。[类型分析](../../src/gpu_runtime/patch_hostside.cpp#L574-L620)实际从宿主模块中的桩函数取签名。[改写器](../../src/gpu_runtime/patch_hostside.cpp#L625-L679)插入按类型区分的 setter 和 `kernelGo`，并将 [RV32 汇编文本](../../src/gpu_runtime/patch_hostside.cpp#L768-L781)放入宿主模块。此时清空的 `launchCallInfo->params` 是改写器的临时列表，运行时的 `launchConfiguration.args` 仍独立存在。
+3. **改写调用。** [patch_hostside](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/patch_hostside.cpp#L729-L753) 按遇到的顺序收集参数。[类型分析](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/patch_hostside.cpp#L574-L620)实际从宿主模块中的桩函数取签名。[改写器](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/patch_hostside.cpp#L625-L679)插入按类型区分的 setter 和 `kernelGo`，并将 [RV32 汇编文本](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/patch_hostside.cpp#L768-L781)放入宿主模块。此时清空的 `launchCallInfo->params` 是改写器的临时列表，运行时的 `launchConfiguration.args` 仍独立存在。
 
 以下是探针改写后宿主 IR 的等价调用次序，省略类型转换和异常分支。实际设备符号为 `_Z8sum_intsPjjS_`。
 
@@ -60,9 +62,9 @@ cudaConfigureCall(grid, block, sharedMem, queue)
 
 ### 2.2 运行阶段把实参变成可执行指令
 
-[运行时](../../src/gpu_runtime/kernel_launch.cpp#L96-L130)记录 grid、block，拒绝非零动态共享内存。[configureKernel](../../src/gpu_runtime/kernel_launch.cpp#L247-L255)记录内核名字和汇编文本，随后三个 [setter](../../src/gpu_runtime/kernel_launch.cpp#L303-L349) 向同一个静态对象追加参数。当前 `kernelGo` 计算了全局尺寸，但[真正发给控制器的调用](../../src/gpu_runtime/kernel_launch.cpp#L474-L490)只有入口、参数个数和参数字。
+[运行时](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L96-L130)记录 grid、block，拒绝非零动态共享内存。[configureKernel](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L247-L255)记录内核名字和汇编文本，随后三个 [setter](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L303-L349) 向同一个静态对象追加参数。当前 `kernelGo` 计算了全局尺寸，但[真正发给控制器的调用](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L474-L490)只有入口、参数个数和参数字。
 
-[uint32_to_li](../../src/gpu_runtime/kernel_launch.cpp#L191-L220) 将第 i 个单字参数写到 `x(10+i)`，始终生成两条 32 位指令。`LUI` 构造高位，`ADDI` 加上符号扩展的低 12 位。当低 12 位的最高位为 1 时，高部预先加一以补偿符号扩展。以本次求和为例，按编码函数可推算如下入口。
+[uint32_to_li](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L191-L220) 将第 i 个单字参数写到 `x(10+i)`，始终生成两条 32 位指令。`LUI` 构造高位，`ADDI` 加上符号扩展的低 12 位。当低 12 位的最高位为 1 时，高部预先加一以补偿符号扩展。以本次求和为例，按编码函数可推算如下入口。
 
 ```asm
 # 地址 280 开始，每条 4 字节
@@ -74,12 +76,12 @@ lui  x12, 0
 addi x12, x12, 148
 ```
 
-[首次装入](../../src/gpu_runtime/kernel_launch.cpp#L403-L469)时，运行时先准备栈，将设置栈指针、调用函数、停机这三行汇编加在设备函数前。以偏移 0 预汇编以估算长度，申请空间后再按实际偏移 304 汇编。最后把上述 24 字节入口拼到汇编结果前面，一次上传。故 `build/prog.hex` 单独看不到装参数的六条指令。
+[首次装入](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L403-L469)时，运行时先准备栈，将设置栈指针、调用函数、停机这三行汇编加在设备函数前。以偏移 0 预汇编以估算长度，申请空间后再按实际偏移 304 汇编。最后把上述 24 字节入口拼到汇编结果前面，一次上传。故 `build/prog.hex` 单独看不到装参数的六条指令。
 
 | 原版设备范围，右端不含 | 内容 | 来源 |
 |---|---|---|
-| `[128,148)`、`[148,152)` | 输入和输出 | [分配器](../../src/gpu_runtime/gpu_runtime.cpp#L62-L116)从 128 起分配 |
-| `[152,280)` | 128 字节栈，初始 `sp=280` | [栈大小](../../src/gpu_runtime/kernel_launch.h#L26)及留存的 `prog.asm` |
+| `[128,148)`、`[148,152)` | 输入和输出 | [分配器](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L62-L116)从 128 起分配 |
+| `[152,280)` | 128 字节栈，初始 `sp=280` | [栈大小](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.h#L26)及留存的 `prog.asm` |
 | `[280,304)` | 三个参数的六条指令 | C++ 拼接的 `paramsCode` |
 | `[304,324)` | 设置 SP、`jal`、三条停机指令 | `prog.hex` 的前五个字 |
 | `[324,460)` | 34 条设备函数指令 | `prog.hex` 剩余 34 个字 |
@@ -114,15 +116,15 @@ sequenceDiagram
     G-->>H: cpu_out_ack 和 cpu_out_data=31
 ```
 
-[控制器](../../src/gpu_controller.sv#L216-L286)先收入口和计数，以计数判断包是否完整。启动阶段只取 `params[0]` 设置 PC，再使能核。[核的控制端口](../../src/gpu_die.sv#L82-L127)没有供控制器直接写入 `a0–a7` 的通路。核从 [C0 发起取指](../../src/core.sv#L759-L785)，执行入口的指令才写入参数寄存器。设备函数在栈上开 32 字节的帧，把 `a0/a1/a2` 分别存到 `s0-16/-20/-24`。本例 `s0=280`，因此长度暂存在地址 260。每轮从那里重新装入 `a1`，用 `bgeu` 比较索引和长度。结束时从 `s0-24` 取回输出地址，执行 `sw` 写入求和结果。返回后，启动代码[写地址 1000004 停机](../../src/core.sv#L523-L550)。[宿主](../../src/gpu_runtime/gpu_runtime.cpp#L144-L202)收到启动完成应答后，仍须发起独立的结果读取。
+[控制器](../../src/gpu_controller.sv#L216-L286)先收入口和计数，以计数判断包是否完整。启动阶段只取 `params[0]` 设置 PC，再使能核。[核的控制端口](../../src/gpu_die.sv#L82-L127)没有供控制器直接写入 `a0–a7` 的通路。核从 [C0 发起取指](../../src/core.sv#L759-L785)，执行入口的指令才写入参数寄存器。设备函数在栈上开 32 字节的帧，把 `a0/a1/a2` 分别存到 `s0-16/-20/-24`。本例 `s0=280`，因此长度暂存在地址 260。每轮从那里重新装入 `a1`，用 `bgeu` 比较索引和长度。结束时从 `s0-24` 取回输出地址，执行 `sw` 写入求和结果。返回后，启动代码[写地址 1000004 停机](../../src/core.sv#L523-L550)。[宿主](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L144-L202)收到启动完成应答后，仍须发起独立的结果读取。
 
 ### 2.4 第二次传 2，为什么打印 31
 
 - **收参已错位。** 列表只追加不清空。第二次为 `[128,5,148,128,2,148]`，新长度在第五个槽，对应 `x14`，旧长度仍在第二个槽。
-- **入口未更新。** 即使本轮重新生成了指令，[按名称命中缓存](../../src/gpu_runtime/kernel_launch.cpp#L426-L470)后也会跳过上传。设备仍从地址 280 执行。单独清空列表不能更新入口，单独重传累积的 48 字节又会覆盖原先 24 字节之后的启动代码。
+- **入口未更新。** 即使本轮重新生成了指令，[按名称命中缓存](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L426-L470)后也会跳过上传。设备仍从地址 280 执行。单独清空列表不能更新入口，单独重传累积的 48 字节又会覆盖原先 24 字节之后的启动代码。
 - **控制包不能补救。** 新包按源码推导为 `KERNEL_LAUNCH, 280, 6, 128, 5, 148, 128, 2, 148`。控制器能收齐这些字，却不会用它们覆盖 `x11`。[20 个槽位](../../src/gpu_controller.sv#L69-L75)包含两个头字，本次只用 8 个。原版连续调用到第七轮才出现的容量风险解释不了第二轮的失败。
 
-**已有证据。** 按[探针步骤](probes.md)生成的独立目录中，`build/sum_ints/sum_ints-hostraw.ll` 第 61、67、73 行显示宿主偏移，`sum_ints-hostpatched.ll` 第 82–88、153、182–185 行显示 setter、长度选择和调用，`sum_ints-device.s` 第 10–16、21–23、40–47 行显示参数保存、循环判断、结果写回和返回。`relaunch.log` 第 50–61 行记录 20、4、128、180 字节分配和两次 31。探针向设备端输出写入 999，但没有回读确认哨兵，也未采集第二轮 `x11` 或写事务。宿主复用了接收变量，[读回循环](../../src/gpu_runtime/gpu_runtime.cpp#L157-L169)可能超时退出。两次打印能确认宿主结果错误，设备实际执行的循环次数仍需波形验证。
+**已有证据。** 按[探针步骤](probes.md)生成的独立目录中，`build/sum_ints/sum_ints-hostraw.ll` 第 61、67、73 行显示宿主偏移，`sum_ints-hostpatched.ll` 第 82–88、153、182–185 行显示 setter、长度选择和调用，`sum_ints-device.s` 第 10–16、21–23、40–47 行显示参数保存、循环判断、结果写回和返回。`relaunch.log` 第 50–61 行记录 20、4、128、180 字节分配和两次 31。探针向设备端输出写入 999，但没有回读确认哨兵，也未采集第二轮 `x11` 或写事务。宿主复用了接收变量，[读回循环](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L157-L169)可能超时退出。两次打印能确认宿主结果错误，设备实际执行的循环次数仍需波形验证。
 
 ## 3. B 和 C 共用的启动约定
 
@@ -130,14 +132,14 @@ sequenceDiagram
 
 | 生命周期 | 放什么 | 由谁管理 |
 |---|---|---|
-| 设备上下文 | 存储分配、栈、程序缓存，C 另有参数区 | [创建与销毁上下文](../../src/gpu_runtime/gpu_runtime.cpp#L49-L71)时统一初始化和失效，重建后不能沿用旧地址 |
-| 已装载的内核 | 模块或源码标识、符号、ABI 版本和参数签名、入口地址、长度 | 扩展[当前按名字查找的缓存](../../src/gpu_runtime/kernel_launch.cpp#L82-L89)。同名不同实现不能误命中，实参值不参与查找 |
+| 设备上下文 | 存储分配、栈、程序缓存，C 另有参数区 | [创建与销毁上下文](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L49-L71)时统一初始化和失效，重建后不能沿用旧地址 |
+| 已装载的内核 | 模块或源码标识、符号、ABI 版本和参数签名、入口地址、长度 | 扩展[当前按名字查找的缓存](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L82-L89)。同名不同实现不能误命中，实参值不参与查找 |
 | 一次调用 | grid、block、实参快照、执行和完成状态 | `cudaConfigureCall` 保存配置，`configureKernel` 开始新的实参列表并保留本次配置，`kernelGo` 在发命令前完成校验和打包，成功或失败后释放本轮状态 |
 
-**把参数签名和实际值分别校验。** 让改写器从桩函数生成按序的类型表，核对设备函数所需的字宽和寄存器顺序。第一版只支持 0 至 8 个单字实参，按序占用 `a0–a7`。现有生成器按编号递增，第九个字会写到 `x18`，不会自动变成栈参数。控制器还能接收 18 个负载字也不能改变函数的取参方式。签名不符、超限、未实现的多字类型或按值结构体，应在写设备前报错。[部分 setter 尚未实现](../../src/gpu_runtime/kernel_launch.cpp#L279-L351)。多线程配置也要单独校验，不能由参数传递成功推断已有线程调度能力。
+**把参数签名和实际值分别校验。** 让改写器从桩函数生成按序的类型表，核对设备函数所需的字宽和寄存器顺序。第一版只支持 0 至 8 个单字实参，按序占用 `a0–a7`。现有生成器按编号递增，第九个字会写到 `x18`，不会自动变成栈参数。控制器还能接收 18 个负载字也不能改变函数的取参方式。签名不符、超限、未实现的多字类型或按值结构体，应在写设备前报错。[部分 setter 尚未实现](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/kernel_launch.cpp#L279-L351)。多线程配置也要单独校验，不能由参数传递成功推断已有线程调度能力。
 
-- 32 位整数保留全部位。对[指针](../../src/gpu_runtime/launch_args.h#L180-L183)先检查能否表示为 32 位设备地址，并验证属于当前上下文的合法分配，按签名处理空指针。宿主对象的地址不能直接截断。
-- [浮点标量](../../src/gpu_runtime/launch_args.h#L137-L140)现在做数值转换，`1.5f` 会变成 1。应以 `memcpy` 等方式保留位串 `0x3fc00000`。浮点数组传的是设备地址，已有的数组测试不能验证这一点。
+- 32 位整数保留全部位。对[指针](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/launch_args.h#L180-L183)先检查能否表示为 32 位设备地址，并验证属于当前上下文的合法分配，按签名处理空指针。宿主对象的地址不能直接截断。
+- [浮点标量](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/launch_args.h#L137-L140)现在做数值转换，`1.5f` 会变成 1。应以 `memcpy` 等方式保留位串 `0x3fc00000`。浮点数组传的是设备地址，已有的数组测试不能验证这一点。
 
 **只留一条有效的传参路径。** B、C 的软件入口都能自己装好寄存器。上传完成后统一调用 `gpuLaunchKernel(E, 0, nullptr)`，E 是启动入口。这里的 0 仅表示启动命令没有附加负载，函数仍可有三个参数。[控制器已有这一分支](../../src/gpu_controller.sv#L245-L275)。对于零实参内核，还应跳过空的参数拷贝，避免对空向量取 `&v[0]`，也避免[接收数据状态](../../src/gpu_controller.sv#L288-L306)等待首字。
 
@@ -166,7 +168,7 @@ sequenceDiagram
 
 **关键是核怎样知道参数在哪里。** 目前控制器只能设置 PC，无法顺带设置一个参数基址寄存器。最小实现可以由运行时为每个上下文确定一个固定地址，生成入口时就把各字段地址编码进 `lw`。只有地址固定，里面的值每轮都可以变。参数区在执行期间由软件约定只读，当前硬件没有隔离保护。
 
-下表是一种**新的示例布局**。要在 [gpuCreateContext](../../src/gpu_runtime/gpu_runtime.cpp#L49-L65) 创建空闲区之前保留参数和栈，并让 `kernelGo` 复用已预留的栈。不能直接在原例运行中向 128 写参数，否则会覆盖输入。只对启用该约定的上下文使用新布局，手工汇编路径保持原约定。
+下表是一种**新的示例布局**。要在 [gpuCreateContext](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L49-L65) 创建空闲区之前保留参数和栈，并让 `kernelGo` 复用已预留的栈。不能直接在原例运行中向 128 写参数，否则会覆盖输入。只对启用该约定的上下文使用新布局，手工汇编路径保持原约定。
 
 | 新设备范围 | 内容 | 说明 |
 |---|---|---|
@@ -208,7 +210,7 @@ halt
 
 ## 6. 两种方案各花多少代价
 
-比较同一个三参数例子，B 每次全量刷新前缀，C 采用低地址固定区。两者都发送零附加负载的启动命令。只数 [宿主显式调用 tick](../../src/gpu_runtime/gpu_runtime.cpp#L39-L47) 的发送拍。[一次 COPY](../../src/gpu_runtime/gpu_runtime.cpp#L120-L143) 用命令、目的地址、字节数和数据，每字一拍。[启动](../../src/gpu_runtime/gpu_runtime.cpp#L179-L202)用命令、入口、计数三拍。排除共同的输入输出、等待完成、汇编时间和设备执行时间。
+比较同一个三参数例子，B 每次全量刷新前缀，C 采用低地址固定区。两者都发送零附加负载的启动命令。只数 [宿主显式调用 tick](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L39-L47) 的发送拍。[一次 COPY](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L120-L143) 用命令、目的地址、字节数和数据，每字一拍。[启动](https://github.com/lookup1980/VeriGPU/blob/e3943644385f99343a572008af6466a7d0252424/src/gpu_runtime/gpu_runtime.cpp#L179-L202)用命令、入口、计数三拍。排除共同的输入输出、等待完成、汇编时间和设备执行时间。
 
 | 比较项 | B 改入口指令 | C 写独立数据 |
 |---|---:|---:|
